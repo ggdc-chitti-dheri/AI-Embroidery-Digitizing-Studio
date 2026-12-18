@@ -1,10 +1,11 @@
 streamlit
 groq
-pymupdf
-cairosvg
-pyembroidery
 opencv-python-headless
-scikit-learn
 numpy
-Pillow
 pandas
+pyembroidery
+Pillow
+scikit-learn
+cairosvg
+PyMuPDF
+rembg[cpu]
