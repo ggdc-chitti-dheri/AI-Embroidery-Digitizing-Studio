@@ -1,0 +1,10 @@
+streamlit
+groq
+opencv-python-headless
+numpy
+pandas
+pyembroidery
+Pillow
+scikit-learn
+cairosvg
+PyMuPDF
