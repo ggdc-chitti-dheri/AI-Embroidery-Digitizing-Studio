@@ -420,7 +420,7 @@ def garment_preview(art, hex_color, kind, product, service):
 # --------------------------------------------------------------------------
 # Settings
 # --------------------------------------------------------------------------
-MODEL = "llama-3.3-70b-versatile"
+MODEL = "openai/gpt-oss-120b"
 STYLES = ["Floral", "Paisley", "Geometric", "Border", "Neckline", "Sleeve"]
 HOOPS = {
     "100 x 100 mm": (100, 100),
