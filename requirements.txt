@@ -1,9 +1,0 @@
-streamlit
-groq
-cairosvg
-pyembroidery
-opencv-python-headless
-scikit-learn
-numpy
-Pillow
-pandas
