@@ -438,7 +438,7 @@ def garment_preview(art, hex_color, kind, product, service):
 # --------------------------------------------------------------------------
 # Settings
 # --------------------------------------------------------------------------
-MODEL = "openai/gpt-oss-120b"
+MODEL = "llama-3.3-70b-versatile"
 STYLES = ["Floral", "Paisley", "Geometric", "Border", "Neckline", "Sleeve"]
 HOOPS = {
     "100 x 100 mm": (100, 100),
@@ -625,8 +625,10 @@ if page == "Studio":
     fabric = st.sidebar.selectbox("Fabric / کپڑا", list(FABRICS.keys()))
     fabric_hex = st.sidebar.color_picker("Fabric color / رنگ", "#800020")
     services = PRICES[product]
+    if st.session_state.get("service_sel") not in services:
+        st.session_state.service_sel = list(services.keys())[0]
     service = st.sidebar.selectbox(
-        "Embroidery service", list(services.keys()),
+        "Embroidery service", list(services.keys()), key="service_sel",
         format_func=lambda s: "%s - Rs %s" % (s, format(services[s], ",")),
     )
     price = int(services[service])
@@ -698,17 +700,29 @@ def garment_png():
     return png_bytes(garment_preview(art, fabric_hex, fabric, product, service))
 
 
+def pick_service(name):
+    st.session_state.service_sel = name
+
+
 def tab_preview():
     art = current_art()
     if art is None:
         st.info("Create a design first (tab 1).")
         return
-    img = garment_preview(art, fabric_hex, fabric, product, service)
-    st.image(img, width=460)
+    st.success("Selected: %s - %s | %s %s | Rs %s" % (product, service, fabric, fabric_hex, format(price, ",")))
+    st.image(garment_preview(art, fabric_hex, fabric, product, service), width=460)
     if st.session_state.get("stitch_img") is None:
         st.caption("Showing the drawing. Digitize it (tab 3) to see real stitch texture here.")
-    st.success("%s - %s | %s %s | Price: Rs %s" % (product, service, fabric, fabric_hex, format(price, ",")))
-    st.caption("The preview is free. Downloading the machine files costs Rs %s." % FEE)
+    st.caption("Previews are FREE for every placement. Only the machine files cost Rs %s." % FEE)
+
+    st.subheader("Try every placement (free)")
+    cols = st.columns(2)
+    for i, (name, p) in enumerate(PRICES[product].items()):
+        with cols[i % 2]:
+            st.image(garment_preview(art, fabric_hex, fabric, product, name),
+                     caption="%s - Rs %s" % (name, format(p, ",")), use_container_width=True)
+            st.button("Selected" if name == service else "Choose this", key="pick_%s_%s" % (product, name),
+                      on_click=pick_service, args=(name,), disabled=(name == service))
 
 
 def tab_digitize():
