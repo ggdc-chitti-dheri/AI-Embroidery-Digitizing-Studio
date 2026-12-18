@@ -1,12 +1,13 @@
 """
 app.py - AI Embroidery Digitizing Studio (Streamlit, single file)
 
-Phase 1  AI drawing from text (Groq writes SVG), edit + undo, upload image
+Phase 1  AI drawing from text (Groq writes SVG), edit + undo, automatic background removal
 Phase 2  Fabric / colour preview on dress, shawl or frame + price list
 Phase 3  Digitizing -> DST (multi-head machines) + PES/JEF/EXP, machine sheet
 Phase 4  Orders, Rs 100 file download (manual payment check), admin panel
 """
 import datetime
+import hashlib
 import io
 import math
 import os
@@ -22,6 +23,12 @@ import pandas as pd
 import pyembroidery
 import streamlit as st
 from PIL import Image, ImageChops, ImageDraw
+
+# Optional AI background remover. Install rembg[cpu] for best results.
+try:
+    from rembg import remove as rembg_remove
+except Exception:
+    rembg_remove = None
 from sklearn.cluster import KMeans
 
 
@@ -48,6 +55,7 @@ FABRICS = {
     "Velvet": (0.40, 14),
     "Chiffon": (0.50, 5),
     "Linen": (0.40, 16),
+    "Khaddar": (0.42, 18),
 }
 EXTRA_FORMATS = ["pes", "jef", "exp"]
 
@@ -82,11 +90,21 @@ def svg_to_image(svg_text, size=600):
 
 
 def remove_background(img, tol=40):
-    """Make a plain (e.g. white) background transparent. Keeps images that already have alpha."""
+    """Remove an uploaded image background with rembg; use a simple fallback if unavailable."""
     img = img.convert("RGBA")
-    if max(img.size) > 1200:
-        r = 1200 / max(img.size)
-        img = img.resize((int(img.width * r), int(img.height * r)), Image.LANCZOS)
+    if max(img.size) > 1600:
+        ratio = 1600 / max(img.size)
+        img = img.resize((int(img.width * ratio), int(img.height * ratio)), Image.LANCZOS)
+    if rembg_remove is not None:
+        try:
+            source = io.BytesIO()
+            img.save(source, format="PNG")
+            result = rembg_remove(source.getvalue())
+            return Image.open(io.BytesIO(result)).convert("RGBA")
+        except Exception:
+            st.session_state["background_removal_fallback_used"] = True
+    else:
+        st.session_state["background_removal_fallback_used"] = True
     a = np.array(img)
     if (a[..., 3] < 250).sum() > 0.02 * a[..., 3].size:
         return img
@@ -378,6 +396,14 @@ def _tile(layer, art, cx, cy, width, angle=0):
     layer.paste(a, (int(cx - a.width / 2), int(cy - a.height / 2)), a)
 
 
+def _tile_fit(layer, art, box):
+    """Fit a complete embroidery layout into a garment panel."""
+    x1, y1, x2, y2 = box
+    a = art.copy().convert("RGBA")
+    fitted = a.resize((x2 - x1, y2 - y1), Image.LANCZOS)
+    layer.alpha_composite(fitted, (x1, y1))
+
+
 def _flags(service):
     s = service.lower()
     full = "full" in s
@@ -401,18 +427,21 @@ def garment_preview(art, hex_color, kind, product, service):
         md.polygon([(235, 110), (90, 330), (135, 385), (218, 305), (205, 810),
                     (515, 810), (502, 305), (585, 385), (630, 330), (485, 110)], fill=255)
         md.ellipse((300, 45, 420, 185), fill=0)
-        if f["neck"]:
-            _tile(layer, art, 360, 222, 130)
-        if f["sleeves"]:
-            _tile(layer, art, 150, 338, 100, 40)
-            _tile(layer, art, 570, 338, 100, -40)
-        if f["border"]:
-            for x in (255, 360, 465):
-                _tile(layer, art, x, 775, 80)
-        if f["full"]:
-            for row, y in enumerate(range(300, 700, 95)):
-                for x in ((290, 430) if row % 2 else (250, 360, 470)):
-                    _tile(layer, art, x, y, 70)
+        full_layout = f["full"] or st.session_state.get("ai_placement") == "Full shirt"
+        if full_layout:
+            _tile_fit(layer, art, (225, 245, 495, 770))
+        else:
+            if f["neck"] or st.session_state.get("ai_placement") == "Neckline":
+                _tile(layer, art, 360, 222, 130)
+            if f["sleeves"] or st.session_state.get("ai_placement") == "Sleeves":
+                _tile(layer, art, 150, 338, 100, 40)
+                _tile(layer, art, 570, 338, 100, -40)
+            if f["border"] or st.session_state.get("ai_placement") == "Daman":
+                for x in (255, 360, 465):
+                    _tile(layer, art, x, 775, 80)
+            if st.session_state.get("ai_placement") == "Trousers":
+                for y in (735, 765):
+                    _tile(layer, art, 360, y, 220)
     elif product == "Shawl":
         md.rectangle((130, 90, 590, 790), fill=255)
         for x in range(180, 560, 95):
@@ -439,7 +468,23 @@ def garment_preview(art, hex_color, kind, product, service):
 # Settings
 # --------------------------------------------------------------------------
 MODEL = "openai/gpt-oss-120b"
-STYLES = ["Floral", "Paisley", "Geometric", "Border", "Neckline", "Sleeve"]
+STYLES = [
+    "Floral", "Paisley", "Geometric", "Traditional Pakistani", "Modern",
+    "Arabic", "Zari", "Mirror Work", "Phulkari", "All-over", "Border"
+]
+EMBROIDERY_PARTS = ["Neckline", "Sleeves", "Daman", "Trousers", "Shawl", "Full shirt"]
+FABRIC_COLORS = {
+    "White": "#FFFFFF", "Off-white": "#F5F0E6", "Cream": "#F5ECD7",
+    "Black": "#111111", "Red": "#D71920", "Maroon": "#800020",
+    "Burgundy": "#6D1237", "Pink": "#F4A6B8", "Hot pink": "#E6007E",
+    "Rose": "#C08081", "Orange": "#F07818", "Mustard": "#D6A500",
+    "Yellow": "#F4D21F", "Gold": "#C9A227", "Green": "#168447",
+    "Dark green": "#075B35", "Mint": "#A8DCC5", "Teal": "#008C8C",
+    "Turquoise": "#40E0D0", "Sky blue": "#87CEEB", "Blue": "#1769AA",
+    "Navy blue": "#14264A", "Royal blue": "#4169E1", "Purple": "#7030A0",
+    "Lavender": "#B7A1D8", "Grey": "#808080", "Silver": "#C0C0C0",
+    "Brown": "#795548", "Beige": "#D8C3A5"
+}
 HOOPS = {
     "100 x 100 mm": (100, 100),
     "130 x 180 mm": (130, 180),
@@ -460,458 +505,16 @@ DEFAULT_PAYMENT = "JazzCash / Easypaisa: 03XX-XXXXXXX (Account title: YOUR NAME)
 DEFAULT_FEE = 100
 
 SYSTEM_PROMPT = (
-    "You are an expert embroidery designer. Return ONLY valid SVG code, with no explanation and no markdown. "
-    "Use viewBox='0 0 600 600' and a transparent background (no background rectangle). "
-    "Use only the thread colors given. Make the design symmetrical, neat and simple. "
-    "Imitate embroidery: stroked paths with stroke-dasharray for running stitches, thick rounded strokes "
-    "for satin stitch, and filled shapes with a thin darker outline for fill stitch. "
-    "Keep the design inside a 40px margin. Use at most 6 different colors."
-)
-
-st.set_page_config(page_title="Embroidery Digitizing Studio", page_icon="🧵", layout="wide")
-st.markdown(
-    """
-<style>
-h1, h2, h3 { color: #800020; }
-.stButton > button { background: #800020; color: #fff; border: 1px solid #C9A227; border-radius: 8px; }
-.stButton > button:hover { background: #a3223d; color: #fff; border-color: #C9A227; }
-.stDownloadButton > button { background: #C9A227; color: #3b0010; border: 1px solid #800020; border-radius: 8px; }
-.swatch { display:inline-block; width:18px; height:18px; border-radius:4px; border:1px solid #888; vertical-align:middle; margin-right:6px; }
-</style>
-""",
-    unsafe_allow_html=True,
-)
-
-
-# --------------------------------------------------------------------------
-# Helpers: secrets + database
-# --------------------------------------------------------------------------
-def secret(name, default=""):
-    try:
-        return st.secrets[name]
-    except Exception:
-        return default
-
-
-@st.cache_resource
-def db():
-    con = sqlite3.connect("studio.db", check_same_thread=False)
-    con.execute("CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY, value TEXT)")
-    con.execute(
-        """CREATE TABLE IF NOT EXISTS orders(
-        id INTEGER PRIMARY KEY AUTOINCREMENT, created TEXT, name TEXT, phone TEXT,
-        product TEXT, fabric TEXT, fabric_color TEXT, service TEXT, price INTEGER,
-        txn_id TEXT, status TEXT, design_json TEXT, svg TEXT, fmt TEXT,
-        preview BLOB, dst BLOB, extra BLOB, screenshot BLOB)"""
-    )
-    con.commit()
-    return con
-
-
-def get_setting(key, default):
-    row = db().execute("SELECT value FROM settings WHERE key=?", (key,)).fetchone()
-    return row[0] if row else default
-
-
-def set_setting(key, value):
-    db().execute("INSERT OR REPLACE INTO settings VALUES(?,?)", (key, value))
-    db().commit()
-
-
-def get_prices():
-    try:
-        return json.loads(get_setting("prices", json.dumps(DEFAULT_PRICES)))
-    except Exception:
-        return DEFAULT_PRICES
-
-
-def get_fee():
-    try:
-        return int(get_setting("fee", str(DEFAULT_FEE)))
-    except Exception:
-        return DEFAULT_FEE
-
-
-def png_bytes(img):
-    buf = io.BytesIO()
-    img.save(buf, format="PNG")
-    return buf.getvalue()
-
-
-# --------------------------------------------------------------------------
-# Groq AI (writes SVG)
-# --------------------------------------------------------------------------
-def ask_groq(key, messages):
-    from groq import Groq
-
-    try:
-        r = Groq(api_key=key).chat.completions.create(
-            model=MODEL, messages=messages, temperature=0.7, max_tokens=4000
-        )
-        return r.choices[0].message.content
-    except Exception as e:
-        msg = str(e).lower()
-        if "401" in msg or "invalid api key" in msg or "invalid_api_key" in msg:
-            raise RuntimeError("Your Groq API key looks invalid. Please check it.")
-        if "429" in msg or "rate limit" in msg:
-            raise RuntimeError("Groq rate limit reached. Please wait a minute and try again.")
-        raise RuntimeError("Groq error: %s" % e)
-
-
-def clean_svg(text):
-    m = re.search(r"<svg.*?</svg>", text, re.S | re.I)
-    if not m:
-        raise ValueError("The AI did not return an SVG drawing.")
-    svg = m.group(0)
-    if "xmlns=" not in svg[:300]:
-        svg = svg.replace("<svg", '<svg xmlns="http://www.w3.org/2000/svg"', 1)
-    ET.fromstring(svg)  # validate XML
-    return svg
-
-
-def reset_results():
-    for k in ("build", "stitch_img", "dst", "extra", "extra_fmt"):
-        st.session_state.pop(k, None)
-
-
-def set_design(svg=None, img=None):
-    if svg is not None:
-        img = crop_to_content(svg_to_image(svg))
-    st.session_state.svg = svg
-    st.session_state.design = img
-    reset_results()
-
-
-def run_ai(user_msg, previous_svg=None):
-    key = secret("GROQ_API_KEY") or st.session_state.get("api_key", "")
-    if not key:
-        st.error("Please enter your Groq API key in the sidebar (Configuration).")
-        return
-    msgs = [{"role": "system", "content": SYSTEM_PROMPT}]
-    if previous_svg:
-        msgs.append({
-            "role": "user",
-            "content": "Here is the current SVG:\n%s\n\nApply this change and return the full updated SVG only: %s"
-            % (previous_svg, user_msg),
-        })
-    else:
-        msgs.append({"role": "user", "content": user_msg})
-    with st.spinner("Drawing your embroidery..."):
-        try:
-            svg = clean_svg(ask_groq(key, msgs))
-            set_design(svg=svg)
-        except Exception as e:
-            st.error("The drawing failed: %s. Please press the button again." % e)
-            return
-    st.session_state.history.append(svg)
-    st.session_state.history = st.session_state.history[-5:]
-
-
-# --------------------------------------------------------------------------
-# Sidebar: navigation, configuration, choices
-# --------------------------------------------------------------------------
-st.session_state.setdefault("history", [])
-st.title("🧵 AI Embroidery Digitizing Studio")
-
-page = st.sidebar.radio("Menu", ["Studio", "Admin"], horizontal=True)
-st.sidebar.header("⚙️ Configuration")
-st.sidebar.text_input("Groq API key", type="password", key="api_key",
-                      help="Free key from console.groq.com. Kept only in this session.")
-
-PRICES = get_prices()
-if page == "Studio":
-    st.sidebar.header("🧵 Your choices")
-    product = st.sidebar.selectbox("Product / پروڈکٹ", list(PRICES.keys()))
-    fabric = st.sidebar.selectbox("Fabric / کپڑا", list(FABRICS.keys()))
-    fabric_hex = st.sidebar.color_picker("Fabric color / رنگ", "#800020")
-    services = PRICES[product]
-    if st.session_state.get("service_sel") not in services:
-        st.session_state.service_sel = list(services.keys())[0]
-    service = st.sidebar.selectbox(
-        "Embroidery service", list(services.keys()), key="service_sel",
-        format_func=lambda s: "%s - Rs %s" % (s, format(services[s], ",")),
-    )
-    price = int(services[service])
-    FEE = get_fee()
-
-
-# --------------------------------------------------------------------------
-# STUDIO
-# --------------------------------------------------------------------------
-def tab_design():
-    t_ai, t_up = st.tabs(["✨ Describe with AI", "📤 Upload image"])
-    with t_ai:
-        desc = st.text_area("Describe the embroidery (English / اردو)",
-                            placeholder="gold and cream floral vine for a neckline, symmetrical")
-        c = st.columns(4)
-        style = c[0].selectbox("Style", STYLES)
-        t1 = c[1].color_picker("Thread 1", "#C9A227")
-        t2 = c[2].color_picker("Thread 2", "#F5ECD7")
-        t3 = c[3].color_picker("Thread 3", "#2E7D32")
-        if st.button("✨ Draw Embroidery"):
-            if not desc.strip():
-                st.warning("Please describe a design first.")
-            else:
-                run_ai("Design: %s\nStyle: %s\nThread colors: %s, %s, %s" % (desc, style, t1, t2, t3))
-        if st.session_state.get("svg"):
-            edit = st.text_input("Change something (e.g. make leaves bigger, change gold to silver)", key="edit_text")
-            b1, b2 = st.columns(2)
-            if b1.button("Apply edit"):
-                if edit.strip():
-                    run_ai(edit, st.session_state.svg)
-                else:
-                    st.warning("Type the change you want first.")
-            if b2.button("↩ Undo"):
-                if len(st.session_state.history) > 1:
-                    st.session_state.history.pop()
-                    try:
-                        set_design(svg=st.session_state.history[-1])
-                    except Exception as e:
-                        st.error("Could not restore the previous drawing: %s" % e)
-                else:
-                    st.info("Nothing to undo.")
-    with t_up:
-        up = st.file_uploader("Upload a design or logo (PNG / JPG)", type=["png", "jpg", "jpeg"])
-        if up is not None and st.button("Use this image"):
-            try:
-                img = crop_to_content(remove_background(Image.open(up)))
-                st.session_state.history = []
-                set_design(svg=None, img=img)
-                st.success("Image loaded.")
-            except Exception as e:
-                st.error("Could not read this image: %s" % e)
-
-    design = st.session_state.get("design")
-    if design is None:
-        st.info("Describe a design or upload an image to begin.")
-        return
-    st.image(on_fabric(design, fabric_hex, fabric), caption="Your design on the chosen fabric", width=420)
-    if st.session_state.get("svg"):
-        st.download_button("⬇ Download SVG", st.session_state.svg, "design.svg", "image/svg+xml")
-
-
-def current_art():
-    art = st.session_state.get("stitch_img")
-    return art if art is not None else st.session_state.get("design")
-
-
-def garment_png():
-    art = current_art()
-    return png_bytes(garment_preview(art, fabric_hex, fabric, product, service))
-
-
-def pick_service(name):
-    st.session_state.service_sel = name
-
-
-def tab_preview():
-    art = current_art()
-    if art is None:
-        st.info("Create a design first (tab 1).")
-        return
-    st.success("Selected: %s - %s | %s %s | Rs %s" % (product, service, fabric, fabric_hex, format(price, ",")))
-    st.image(garment_preview(art, fabric_hex, fabric, product, service), width=460)
-    if st.session_state.get("stitch_img") is None:
-        st.caption("Showing the drawing. Digitize it (tab 3) to see real stitch texture here.")
-    st.caption("Previews are FREE for every placement. Only the machine files cost Rs %s." % FEE)
-
-    st.subheader("Try every placement (free)")
-    cols = st.columns(2)
-    for i, (name, p) in enumerate(PRICES[product].items()):
-        with cols[i % 2]:
-            st.image(garment_preview(art, fabric_hex, fabric, product, name),
-                     caption="%s - Rs %s" % (name, format(p, ",")), use_container_width=True)
-            st.button("Selected" if name == service else "Choose this", key="pick_%s_%s" % (product, name),
-                      on_click=pick_service, args=(name,), disabled=(name == service))
-
-
-def tab_digitize():
-    design = st.session_state.get("design")
-    if design is None:
-        st.info("Create a design first (tab 1).")
-        return
-    c1, c2, c3 = st.columns(3)
-    n_colors = c1.slider("Thread colors (needles)", 2, 9, 6)
-    width_mm = c2.number_input("Design width (mm)", 20, 600, 100, step=10)
-    hoop = c3.selectbox("Hoop / field", list(HOOPS.keys()))
-    extra_fmt = st.selectbox("Extra file format (DST is always included)", EXTRA_FORMATS)
-    row_mm = FABRICS[fabric][0]
-    st.caption("Stitch density for %s: row spacing %.2f mm." % (fabric, row_mm))
-
-    if st.button("🧵 Digitize design"):
-        with st.spinner("Generating stitches..."):
-            try:
-                build = build_pattern(design, n_colors, float(width_mm), row_mm)
-                pat = build["pattern"]
-                st.session_state.build = build
-                st.session_state.stitch_img = render_stitches(pat, build["colors"])
-                st.session_state.dst = export_bytes(pat, "dst")
-                st.session_state.extra = export_bytes(pat, extra_fmt)
-                st.session_state.extra_fmt = extra_fmt
-            except Exception as e:
-                st.error("Digitizing failed: %s" % e)
-
-    build = st.session_state.get("build")
-    if not build:
-        return
-    s = build["stats"]
-    st.image(st.session_state.stitch_img, caption="Stitch preview (thread view)", width=460)
-    hw, hh = HOOPS[hoop]
-    fits = (s["width_mm"] <= hw and s["height_mm"] <= hh) or (s["width_mm"] <= hh and s["height_mm"] <= hw)
-    if not fits:
-        st.warning("Design is %s x %s mm, which is larger than the %s hoop." % (s["width_mm"], s["height_mm"], hoop))
-    m = st.columns(4)
-    m[0].metric("Stitches", format(s["stitches"], ","))
-    m[1].metric("Size (mm)", "%s x %s" % (s["width_mm"], s["height_mm"]))
-    m[2].metric("Color changes", s["color_changes"])
-    m[3].metric("Est. time (1 head)", "%s min" % s["minutes"])
-    st.subheader("Machine sheet: color to needle")
-    for i, col in enumerate(build["colors"], 1):
-        st.markdown('<span class="swatch" style="background:%s"></span> **Needle %d** - %s'
-                    % (col, i, col), unsafe_allow_html=True)
-    st.caption("Complex designs should be checked in embroidery software before machine sewing. "
-               "DST holds no thread colors: the operator assigns each color stop to a needle.")
-    st.info("Machine files unlock after payment approval (tab 4).")
-
-
-def tab_order():
-    if st.session_state.get("build") is None:
-        st.info("Digitize your design first (tab 3).")
-    st.subheader("Order summary")
-    st.write("**Product:** %s | **Fabric:** %s (%s) | **Service:** %s"
-             % (product, fabric, fabric_hex, service))
-    st.write("**Embroidery price:** Rs %s (paid at the shop)" % format(price, ","))
-    st.write("**Machine files (DST + extra format):** Rs %s (pay now to unlock the download)" % FEE)
-    st.info(get_setting("payment", DEFAULT_PAYMENT))
-
-    with st.form("order_form"):
-        name = st.text_input("Your name")
-        phone = st.text_input("Phone number")
-        txn = st.text_input("Transaction ID (JazzCash / Easypaisa / bank)")
-        shot = st.file_uploader("Payment screenshot (optional if you enter the ID)", type=["png", "jpg", "jpeg"])
-        ok = st.form_submit_button("Place order")
-    if ok:
-        if st.session_state.get("build") is None:
-            st.error("Please digitize your design first.")
-        elif not name.strip() or not phone.strip():
-            st.error("Name and phone are required.")
-        elif not txn.strip() and shot is None:
-            st.error("Enter the transaction ID or upload a payment screenshot.")
-        else:
-            cur = db().execute(
-                """INSERT INTO orders(created,name,phone,product,fabric,fabric_color,service,price,txn_id,
-                status,design_json,svg,fmt,preview,dst,extra,screenshot) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
-                (datetime.datetime.now().isoformat(timespec="seconds"), name.strip(), phone.strip(),
-                 product, fabric, fabric_hex, service, price, txn.strip(), "Pending",
-                 json.dumps({"colors": st.session_state.build["colors"], "stats": st.session_state.build["stats"]}),
-                 st.session_state.get("svg") or "", st.session_state.get("extra_fmt", ""),
-                 garment_png(), st.session_state.dst, st.session_state.extra,
-                 shot.getvalue() if shot else None),
-            )
-            db().commit()
-            st.success("Order placed! Your Order ID is **%d**. Save it with your phone number. "
-                       "We will approve your payment shortly." % cur.lastrowid)
-
-    st.divider()
-    st.subheader("Check my order / download files")
-    c1, c2 = st.columns(2)
-    oid = c1.number_input("Order ID", min_value=1, step=1, key="chk_id")
-    ph = c2.text_input("Phone used in the order", key="chk_phone")
-    if st.button("Check order"):
-        st.session_state.checked = (int(oid), ph.strip())
-    chk = st.session_state.get("checked")
-    if chk:
-        row = db().execute("SELECT status, dst, extra, fmt, preview, svg FROM orders WHERE id=? AND phone=?", chk).fetchone()
-        if not row:
-            st.error("No order found with this ID and phone.")
-        else:
-            status, dst, extra, fmt, preview, svg = row
-            st.write("Status: **%s**" % status)
-            if status == "Approved":
-                st.download_button("⬇ Download DST", dst, "order_%d.dst" % chk[0])
-                if extra and fmt:
-                    st.download_button("⬇ Download %s" % fmt.upper(), extra, "order_%d.%s" % (chk[0], fmt))
-                st.download_button("⬇ Download preview PNG", preview, "order_%d.png" % chk[0], "image/png")
-            elif status == "Rejected":
-                st.error("Payment could not be verified. Please contact the shop.")
-            else:
-                st.info("Payment is pending verification.")
-
-
-def studio():
-    t1, t2, t3, t4 = st.tabs(["1 Design / ڈیزائن", "2 Preview / پری ویو", "3 Digitize / ڈیجیٹائز", "4 Order & Pay / آرڈر"])
-    with t1:
-        tab_design()
-    with t2:
-        tab_preview()
-    with t3:
-        tab_digitize()
-    with t4:
-        tab_order()
-
-
-# --------------------------------------------------------------------------
-# ADMIN
-# --------------------------------------------------------------------------
-def admin():
-    pw = secret("ADMIN_PASSWORD", "admin123")
-    entered = st.text_input("Admin password", type="password")
-    if entered != pw:
-        if entered:
-            st.error("Wrong password.")
-        if pw == "admin123":
-            st.caption("Tip: set ADMIN_PASSWORD in Streamlit Secrets to replace the default password.")
-        return
-
-    t1, t2, t3 = st.tabs(["Orders", "Prices", "Payment details"])
-    with t1:
-        df = pd.read_sql_query(
-            "SELECT id, created, name, phone, product, service, price, txn_id, status FROM orders ORDER BY id DESC",
-            db())
-        st.dataframe(df, use_container_width=True)
-        if len(df):
-            oid = st.selectbox("Open order", df["id"].tolist())
-            row = db().execute("SELECT status, screenshot, preview, dst, extra, fmt, txn_id FROM orders WHERE id=?",
-                               (oid,)).fetchone()
-            status, shot, preview, dst, extra, fmt, txn = row
-            st.write("Status: **%s** | Transaction ID: %s" % (status, txn or "-"))
-            c1, c2 = st.columns(2)
-            if shot:
-                c1.image(shot, caption="Payment screenshot")
-            c2.image(preview, caption="Preview")
-            b = st.columns(4)
-            if b[0].button("✅ Approve"):
-                db().execute("UPDATE orders SET status='Approved' WHERE id=?", (oid,))
-                db().commit()
-                st.rerun()
-            if b[1].button("❌ Reject"):
-                db().execute("UPDATE orders SET status='Rejected' WHERE id=?", (oid,))
-                db().commit()
-                st.rerun()
-            b[2].download_button("DST", dst, "order_%d.dst" % oid)
-            if extra and fmt:
-                b[3].download_button(fmt.upper(), extra, "order_%d.%s" % (oid, fmt))
-    with t2:
-        rows = [{"Product": p, "Service": s, "Price (Rs)": v} for p, d in PRICES.items() for s, v in d.items()]
-        edited = st.data_editor(pd.DataFrame(rows), num_rows="dynamic", use_container_width=True)
-        fee = st.number_input("File download fee (Rs)", 0, 10000, get_fee(), step=10)
-        if st.button("Save prices"):
-            new = {}
-            for _, r in edited.dropna().iterrows():
-                new.setdefault(str(r["Product"]), {})[str(r["Service"])] = int(r["Price (Rs)"])
-            if new:
-                set_setting("prices", json.dumps(new))
-                set_setting("fee", str(int(fee)))
-                st.success("Saved.")
-                st.rerun()
-    with t3:
-        txt = st.text_area("Payment details shown to customers", get_setting("payment", DEFAULT_PAYMENT))
-        if st.button("Save payment details"):
-            set_setting("payment", txt)
-            st.success("Saved.")
-
-
-if page == "Studio":
-    studio()
-else:
-    admin()
+    "You are a professional Pakistani and South Asian embroidery designer and SVG artist. "
+    "Return ONLY complete valid SVG code, with no explanation and no markdown. "
+    "Use viewBox='0 0 600 600', a transparent background, and no background rectangle. "
+    "Use only the exact thread colors supplied by the user. Keep all artwork inside a 35px margin. "
+    "Create polished, balanced embroidery artwork with clean closed paths, smooth curves, "
+    "clear separation between motifs, and carefully arranged details. "
+    "Use realistic embroidery-inspired shapes: satin-style rounded strokes, tatami-style filled "
+    "areas, and neat running-stitch details. Avoid messy overlaps, random marks, tiny noise, "
+    "text, mock-up garments, and photographic effects. Use no more than 6 thread colors. "
+    "For a full-shirt request, create a complete coordinated front-shirt embroidery layout, "
+    "not one isolated logo: include a graceful neckline composition at the top, balanced motifs "
+    "down the front, coordinated side details, and a rich but neat daman border at the bottom. "
+    "Make the design vertically organized and visually connected, with sy
